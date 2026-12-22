@@ -125,7 +125,7 @@ const sendTelegramNotify = async (message) => {
   } catch (error) { console.error('❌ ส่ง Telegram ไม่สำเร็จ'); }
 };
 
-let currentAdminOTP = null; // ตัวแปรเก็บรหัส OTP ชั่วคราว
+let currentAdminOTP = null;
 
 // ==========================================
 // 🔐 ระบบยืนยันตัวตน (รองรับ แอดมินหลัก + พนักงาน)
@@ -134,13 +134,11 @@ const checkAuth = async (req, res, next) => {
     const token = req.headers['authorization'];
     if (!token) return res.status(403).json({ status: 'error', message: 'Unauthorized' });
 
-    // 1. เช็คว่าเป็น Master Admin (เจ้าของเว็บ)
     if (token === (process.env.ADMIN_PIN || "1234")) {
         req.user = { role: 'master', name: 'Admin Master' };
         return next();
     }
 
-    // 2. เช็คว่าเป็น พนักงาน (Employee)
     try {
         const emp = await Employee.findOne({ token: token });
         if (emp) {
@@ -152,18 +150,15 @@ const checkAuth = async (req, res, next) => {
     res.status(403).json({ status: 'error', message: 'Unauthorized: ปฏิเสธการเข้าถึง' });
 };
 
-// API เข้าสู่ระบบโฉมใหม่ (แยกเจ้าของ กับ พนักงาน)
 app.post('/api/admin/login', async (req, res) => {
     const { username, password } = req.body;
 
-    // 1. ตรวจสอบแอดมินหลัก (พิมพ์ User: admin, Pass: รหัส PIN 4 หลัก)
     if (username === 'admin' && password === (process.env.ADMIN_PIN || "1234")) {
         currentAdminOTP = Math.floor(100000 + Math.random() * 900000).toString();
         await sendTelegramNotify(`🔐 <b>แจ้งเตือนเข้าสู่ระบบแอดมินหลัก</b>\n🔑 รหัส OTP คือ: <b>${currentAdminOTP}</b>\n⏳ รหัสใช้ได้ครั้งเดียว`);
         return res.json({ status: 'require_otp', message: 'ส่ง OTP ไป Telegram แล้ว', role: 'master' });
     }
 
-    // 2. ตรวจสอบพนักงาน
     try {
         const emp = await Employee.findOne({ username, password });
         if (emp) {
@@ -179,7 +174,6 @@ app.post('/api/admin/login', async (req, res) => {
     res.status(401).json({ status: 'error', message: 'ชื่อผู้ใช้ หรือ รหัสผ่าน ไม่ถูกต้อง' });
 });
 
-// ยืนยัน OTP (สำหรับแอดมินหลักเท่านั้น)
 app.post('/api/admin/verify_otp', async (req, res) => {
     const { otp } = req.body;
     if (currentAdminOTP && otp === currentAdminOTP) {
@@ -216,7 +210,6 @@ app.delete('/api/admin/employees/:id', checkAuth, async (req, res) => {
     res.json({ status: 'success', message: 'ลบพนักงานเรียบร้อย' });
 });
 
-// API สำหรับดึงประวัติมาดู (เฉพาะเจ้าของ)
 app.get('/api/admin/activity-logs', checkAuth, async (req, res) => {
     if (req.user.role !== 'master') return res.status(403).json({ status: 'error', message: 'เฉพาะเจ้าของเว็บเท่านั้น' });
     const logs = await ActivityLog.find().sort({ createdAt: -1 }).limit(300);
@@ -426,7 +419,7 @@ app.post('/api/withdraw', async (req, res) => {
         await Withdrawal.create({ id: 'WD' + Date.now().toString().slice(-6), phone, name: `${user.firstName} ${user.lastName}`, bankName: user.bankName, bankAccount: user.bankAccount, amount, status: 'pending' });
         
         io.emit('data_updated', { message: `💳 แจ้งถอนเงินใหม่` });
-        sendTelegramNotify(`💳 <b>แจ้งถอนเงิน!</b>\nจาก: ${user.firstName} ${user.lastName}\nยอด: ${amount} บาท\nธนาคาร: user.bankName({user.bankAccount})`);
+        sendTelegramNotify(`💳 <b>แจ้งถอนเงิน!</b>\nจาก: ${user.firstName} ${user.lastName}\nยอด: ${amount} บาท\nธนาคาร: ${user.bankName} (${user.bankAccount})`);
 
         res.json({ status: 'success', message: 'แจ้งถอนเรียบร้อย' });
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
@@ -481,7 +474,6 @@ app.post('/api/admin/reject-withdraw', checkAuth, async (req, res) => {
 // ==========================================
 app.post('/api/bills', async (req, res) => {
     try {
-        // 🔴 เพิ่มการรับค่า timestamp มาจากหน้าเว็บ
         const { customerName, lineUserId, items, timestamp } = req.body;
         
         if (!items || !Array.isArray(items)) {
@@ -502,8 +494,8 @@ app.post('/api/bills', async (req, res) => {
                     rate: parseFloat(i.rate) || 0,
                     status: 'pending', 
                     winAmount: 0,
-                    memo: i.memo || "-", // 🔴 เซฟชื่อคนขาย
-                    realTimestamp: i.realTimestamp || Date.now() // 🔴 เซฟเวลาคีย์จริง
+                    memo: i.memo || "-",
+                    realTimestamp: i.realTimestamp || Date.now()
                 });
             }
         });
@@ -523,7 +515,7 @@ app.post('/api/bills', async (req, res) => {
 
         const d = new Date();
         const shortDate = String(d.getDate()).padStart(2, '0') + String(d.getMonth() + 1).padStart(2, '0');
-        const billIdNew = `BshortDate-{Date.now().toString().slice(-3)}${Math.floor(1000 + Math.random() * 9000)}`;
+        const billIdNew = `B${shortDate}-${Date.now().toString().slice(-3)}${Math.floor(1000 + Math.random() * 9000)}`;
 
         await Bill.create({ 
             billId: billIdNew, 
@@ -532,11 +524,11 @@ app.post('/api/bills', async (req, res) => {
             items: validItems,
             status: 'pending',
             winAmount: 0,
-            createdAt: timestamp || Date.now() // 🔴 บันทึกเวลาย้อนหลังได้
+            createdAt: timestamp || Date.now()
         });
 
         sendTelegramNotify(`🧾 โพยใหม่!\nลูกค้า: ${customerName || "ลูกค้าทั่วไป"}\nยอดรวม: ${totalAmount} ฿`);
-        io.emit('data_updated', { message: `📥 มีบิลใหม่เข้า: customerName||"ลูกค้าทั่วไป"({totalAmount} ฿)` });
+        io.emit('data_updated', { message: `📥 มีบิลใหม่เข้า: ${customerName || "ลูกค้าทั่วไป"} (${totalAmount} ฿)` });
 
         res.json({ status: 'success', billId: billIdNew });
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
@@ -548,7 +540,6 @@ app.get('/api/bills', checkAuth, async (req, res) => {
         let flatData = [];
         bills.forEach(b => {
             b.items.forEach(i => {
-                // 🔴 ส่งข้อมูลกลับไปให้ครบ (เพิ่ม memo และ realTimestamp)
                 flatData.push({ 
                     category: i.category, 
                     billId: b.billId, 
@@ -561,19 +552,6 @@ app.get('/api/bills', checkAuth, async (req, res) => {
                     status: i.status,
                     memo: i.memo || "-" 
                 });
-            });
-        });
-        res.json({ status: 'success', data: flatData });
-    } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
-});
-
-app.get('/api/bills', checkAuth, async (req, res) => {
-    try {
-        const bills = await Bill.find().sort({ createdAt: -1 });
-        let flatData = [];
-        bills.forEach(b => {
-            b.items.forEach(i => {
-                flatData.push({ category: i.category, billId: b.billId, timestamp: b.createdAt, customer: b.customerName, type: i.type, number: i.number, price: i.price, status: i.status });
             });
         });
         res.json({ status: 'success', data: flatData });
@@ -731,9 +709,7 @@ app.post('/api/archive', checkAuth, async (req, res) => {
     res.json({ status: 'success', message: 'ตัดรอบบิลเรียบร้อยแล้ว' });
 });
 
-io.emit('data_updated', { action: 'new_bill', message: 'มีโพยใหม่เข้า' });
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
   console.log(`🚀 [MongoDB Production] Server เปิดรันอยู่ที่พอร์ต ${PORT}`);
 });
-
