@@ -112,11 +112,12 @@ const activityLogSchema = new mongoose.Schema({
 });
 const ActivityLog = mongoose.model('ActivityLog', activityLogSchema);
 
-// ฟังก์ชันบันทึกประวัติอัตโนมัติ
-const logActivity = async (req, action, target, details) => {
+// ฟังก์ชันบันทึกประวัติอัตโนมัติ (รองรับระบุชื่อ/สิทธิ์เองตอนล็อกอิน)
+const logActivity = async (req, action, target, details, overrideUser = null) => {
     try {
-        const adminName = req.user ? req.user.name : 'System';
-        const adminRole = req.user ? req.user.role : 'system';
+        const userObj = overrideUser || req.user;
+        const adminName = userObj ? userObj.name : 'System';
+        const adminRole = userObj ? userObj.role : 'system';
         await ActivityLog.create({ adminName, adminRole, action, target, details });
     } catch (err) { console.error('Log Error:', err); }
 };
@@ -141,14 +142,9 @@ const sendTelegramNotify = async (message) => {
   } catch (error) { console.error('❌ ส่ง Telegram ไม่สำเร็จ'); }
 };
 
-// แจ้งเตือนครบทั้ง Socket + Telegram (ไม่ให้บล็อก response ถ้าส่ง Telegram ช้า)
 const notifyAll = (socketEvent, socketPayload, telegramHtml) => {
-    if (socketEvent) {
-        io.emit(socketEvent, socketPayload);
-    }
-    if (telegramHtml) {
-        sendTelegramNotify(telegramHtml);
-    }
+    if (socketEvent) io.emit(socketEvent, socketPayload);
+    if (telegramHtml) sendTelegramNotify(telegramHtml);
 };
 
 let currentAdminOTP = null;
@@ -181,6 +177,7 @@ app.post('/api/admin/login', async (req, res) => {
 
     if (username === 'admin' && password === (process.env.ADMIN_PIN || "1234")) {
         currentAdminOTP = Math.floor(100000 + Math.random() * 900000).toString();
+        await logActivity(req, '🔐 ขอ OTP ล็อกอิน', 'admin', 'แอดมินหลักขอรหัส OTP ผ่าน Telegram', { name: 'Admin Master', role: 'master' });
         await sendTelegramNotify(`🔐 <b>แจ้งเตือนเข้าสู่ระบบแอดมินหลัก</b>\n🔑 รหัส OTP คือ: <b>${currentAdminOTP}</b>\n⏳ รหัสใช้ได้ครั้งเดียว`);
         return res.json({ status: 'require_otp', message: 'ส่ง OTP ไป Telegram แล้ว', role: 'master' });
     }
@@ -191,7 +188,8 @@ app.post('/api/admin/login', async (req, res) => {
             const newToken = 'EMP-' + Math.random().toString(36).substr(2) + Date.now().toString(36);
             emp.token = newToken;
             await emp.save();
-            
+
+            await logActivity(req, '🔓 เข้าสู่ระบบ', emp.username, `พนักงาน: ${emp.name}`, { name: emp.name, role: emp.role });
             await sendTelegramNotify(`👨‍💼 <b>พนักงานเข้าสู่ระบบ</b>\nชื่อ: ${emp.name}\nUser: ${emp.username}`);
             return res.json({ status: 'success', token: newToken, role: emp.role, name: emp.name });
         }
@@ -204,6 +202,7 @@ app.post('/api/admin/verify_otp', async (req, res) => {
     const { otp } = req.body;
     if (currentAdminOTP && otp === currentAdminOTP) {
         currentAdminOTP = null;
+        await logActivity(req, '✅ ยืนยัน OTP สำเร็จ', 'admin', 'แอดมินหลักเข้าสู่ระบบสำเร็จ', { name: 'Admin Master', role: 'master' });
         sendTelegramNotify(`✅ <b>แอดมินหลักยืนยัน OTP สำเร็จ</b>`);
         res.json({ status: 'success', token: (process.env.ADMIN_PIN || "1234"), role: 'master', name: 'Admin Master' });
     } else {
@@ -263,6 +262,7 @@ app.post('/api/register', async (req, res) => {
         const newUser = new User({ id: Date.now().toString(), firstName, lastName, phone, bankName, bankAccount, password, credit: 0, isBanned: false });
         await newUser.save();
 
+        logActivity(req, '🎉 สมัครสมาชิกใหม่', phone, `ชื่อ: ${firstName} ${lastName || ''} | บัญชี: ${bankName || '-'} ${bankAccount || ''}`, { name: 'ลูกค้าสมัครเอง', role: 'user' });
         notifyAll(
             'data_updated',
             { message: `🎉 สมาชิกใหม่: ${firstName} ${lastName || ''} (${phone})` },
@@ -306,15 +306,16 @@ app.put('/api/users/:phone/credit', checkAuth, async (req, res) => {
         if (!user) return res.status(404).json({ status: 'error', message: 'ไม่พบผู้ใช้งาน' });
         
         const amount = parseFloat(req.body.amount);
-        user.credit += amount;
+        const beforeCredit = user.credit || 0;
+        user.credit = beforeCredit + amount;
         await user.save();
         
-        logActivity(req, '➕ เพิ่มเครดิต', user.phone, `จำนวน ${amount} บาท`);
+        logActivity(req, '➕ เพิ่มเครดิต', user.phone, `จาก ${beforeCredit.toLocaleString()} → ${user.credit.toLocaleString()} ฿ (+${amount.toLocaleString()})`);
         io.emit('credit_updated', { phone: user.phone, newCredit: user.credit, type: 'add' });
         notifyAll(
             'data_updated',
             { message: `➕ เพิ่มเครดิต ${amount} ฿ ให้ ${user.phone}` },
-            `➕ <b>เพิ่มเครดิตลูกค้า</b>\nลูกค้า: ${user.firstName} ${user.lastName || ''} (${user.phone})\nยอดเพิ่ม: +${amount} ฿\nคงเหลือ: ${user.credit} ฿\nโดย: ${req.user.name}`
+            `➕ <b>เพิ่มเครดิตลูกค้า</b>\nลูกค้า: ${user.firstName} ${user.lastName || ''} (${user.phone})\nยอดเพิ่ม: +${amount} ฿\nก่อนหน้า: ${beforeCredit} → คงเหลือ: <b>${user.credit} ฿</b>\nโดย: ${req.user.name}`
         );
 
         res.json({ status: 'success', message: 'อัปเดตเครดิตสำเร็จ', newCredit: user.credit });
@@ -327,17 +328,18 @@ app.put('/api/users/:phone/reduce-credit', checkAuth, async (req, res) => {
         if (!user) return res.status(404).json({ status: 'error', message: 'ไม่พบผู้ใช้งาน' });
         
         const amount = parseFloat(req.body.amount);
-        if (user.credit < amount) return res.status(400).json({ status: 'error', message: 'เครดิตไม่พอให้หัก' });
+        const beforeCredit = user.credit || 0;
+        if (beforeCredit < amount) return res.status(400).json({ status: 'error', message: 'เครดิตไม่พอให้หัก' });
 
-        user.credit -= amount;
+        user.credit = beforeCredit - amount;
         await user.save();
         
-        logActivity(req, '➖ ลดเครดิต', user.phone, `จำนวน ${amount} บาท`);
+        logActivity(req, '➖ ลดเครดิต', user.phone, `จาก ${beforeCredit.toLocaleString()} → ${user.credit.toLocaleString()} ฿ (-${amount.toLocaleString()})`);
         io.emit('credit_updated', { phone: user.phone, newCredit: user.credit, type: 'reduce' });
         notifyAll(
             'data_updated',
             { message: `➖ หักเครดิต ${amount} ฿ จาก ${user.phone}` },
-            `➖ <b>ลดเครดิตลูกค้า</b>\nลูกค้า: ${user.firstName} ${user.lastName || ''} (${user.phone})\nยอดหัก: -${amount} ฿\nคงเหลือ: ${user.credit} ฿\nโดย: ${req.user.name}`
+            `➖ <b>ลดเครดิตลูกค้า</b>\nลูกค้า: ${user.firstName} ${user.lastName || ''} (${user.phone})\nยอดหัก: -${amount} ฿\nก่อนหน้า: ${beforeCredit} → คงเหลือ: <b>${user.credit} ฿</b>\nโดย: ${req.user.name}`
         );
 
         res.json({ status: 'success', message: 'ลดเครดิตสำเร็จ' });
@@ -346,11 +348,11 @@ app.put('/api/users/:phone/reduce-credit', checkAuth, async (req, res) => {
 
 app.delete('/api/users/:phone', checkAuth, async (req, res) => {
     try {
-        const result = await User.deleteOne({ phone: req.params.phone });
-        if (result.deletedCount === 0) return res.status(404).json({ status: 'error', message: 'ไม่พบข้อมูลลูกค้านี้' });
+        const user = await User.findOneAndDelete({ phone: req.params.phone });
+        if (!user) return res.status(404).json({ status: 'error', message: 'ไม่พบข้อมูลลูกค้านี้' });
         
-        logActivity(req, '🗑️ ลบลูกค้า', req.params.phone, `ลบออกจากระบบ`);
-        notifyAll('data_updated', { message: `🗑️ ลบลูกค้า ${req.params.phone}` }, `🗑️ <b>ลบข้อมูลลูกค้า</b>\nเบอร์: ${req.params.phone}\nโดย: ${req.user.name}`);
+        logActivity(req, '🗑️ ลบลูกค้า', req.params.phone, `ชื่อ: ${user.firstName} ${user.lastName || ''} | เครดิตเดิม: ${(user.credit || 0).toLocaleString()} ฿`);
+        notifyAll('data_updated', { message: `🗑️ ลบลูกค้า ${req.params.phone}` }, `🗑️ <b>ลบข้อมูลลูกค้า</b>\nเบอร์: ${req.params.phone}\nชื่อ: ${user.firstName} ${user.lastName || ''}\nเครดิตเดิม: ${user.credit || 0} ฿\nโดย: ${req.user.name}`);
         res.json({ status: 'success', message: 'ลบข้อมูลสำเร็จ' });
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
@@ -358,9 +360,11 @@ app.delete('/api/users/:phone', checkAuth, async (req, res) => {
 app.post('/api/user/updateBank/:phone', checkAuth, async (req, res) => {
     try {
         const { bankName, bankAccount } = req.body;
+        const oldUser = await User.findOne({ phone: req.params.phone });
+        const oldInfo = oldUser ? `${oldUser.bankName || '-'} ${oldUser.bankAccount || '-'}` : '-';
         await User.updateOne({ phone: req.params.phone }, { bankName, bankAccount });
-        logActivity(req, '🏦 แก้ไขบัญชีลูกค้า', req.params.phone, `${bankName} ${bankAccount}`);
-        notifyAll('data_updated', { message: `🏦 อัปเดตบัญชี ${req.params.phone}` }, `🏦 <b>แก้ไขบัญชีธนาคารลูกค้า</b>\nเบอร์: ${req.params.phone}\nบัญชีใหม่: ${bankName} ${bankAccount}\nโดย: ${req.user.name}`);
+        logActivity(req, '🏦 แก้ไขบัญชีลูกค้า', req.params.phone, `จาก ${oldInfo} → ${bankName} ${bankAccount}`);
+        notifyAll('data_updated', { message: `🏦 อัปเดตบัญชี ${req.params.phone}` }, `🏦 <b>แก้ไขบัญชีธนาคารลูกค้า</b>\nเบอร์: ${req.params.phone}\nเดิม: ${oldInfo}\nใหม่: ${bankName} ${bankAccount}\nโดย: ${req.user.name}`);
         res.json({ status: 'success', message: 'อัปเดตบัญชีสำเร็จ' });
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
@@ -433,13 +437,16 @@ app.post('/api/admin/approve-deposit', checkAuth, async (req, res) => {
         await dp.save();
         
         const user = await User.findOne({ phone: dp.phone });
+        let creditDetail = `ยอด ${dp.amount.toLocaleString()} ฿ (รหัส: ${dp.id})`;
         if (user) {
-            user.credit += dp.amount;
+            const before = user.credit || 0;
+            user.credit = before + dp.amount;
             await user.save();
+            creditDetail = `ยอด ${dp.amount.toLocaleString()} ฿ | เครดิต ${before.toLocaleString()} → ${user.credit.toLocaleString()} ฿ (${dp.id})`;
             io.emit('credit_updated', { phone: user.phone, newCredit: user.credit, type: 'add' });
         }
         
-        logActivity(req, '✅ อนุมัติฝากเงิน', dp.phone, `ยอด ${dp.amount} บาท (รหัส: ${dp.id})`);
+        logActivity(req, '✅ อนุมัติฝากเงิน', dp.phone, creditDetail);
         notifyAll(
             'data_updated',
             { message: `✅ อนุมัติยอดฝาก ${dp.amount} ฿ (${dp.phone})` },
@@ -455,7 +462,7 @@ app.delete('/api/admin/deposits/:id', checkAuth, async (req, res) => {
         const deposit = await Deposit.findOneAndDelete({ id: depositId });
         
         if (deposit) {
-            logActivity(req, '🗑️ ลบรายการฝากเงิน', deposit.phone, `ยอด ${deposit.amount} บาท (รหัส: ${deposit.id})`);
+            logActivity(req, '🗑️ ลบรายการฝากเงิน', deposit.phone, `ลูกค้า: ${deposit.name || '-'} | ยอด ${deposit.amount.toLocaleString()} ฿ | สถานะเดิม: ${deposit.status} (${deposit.id})`);
             notifyAll(
                 'data_updated',
                 { message: `🗑️ ลบรายการฝาก ${deposit.id}` },
@@ -509,7 +516,7 @@ app.post('/api/admin/approve-withdraw', checkAuth, async (req, res) => {
             if (user) {
                 io.emit('credit_updated', { phone: user.phone, newCredit: user.credit, type: 'withdraw_success' });
             }
-            logActivity(req, '💳 อนุมัติถอนเงิน', wd.phone, `ยอด ${wd.amount} บาท (รหัส: ${wd.id})`);
+            logActivity(req, '💳 อนุมัติถอนเงิน', wd.phone, `ลูกค้า: ${wd.name || '-'} | ยอด ${wd.amount.toLocaleString()} ฿ | ${wd.bankName || '-'} ${wd.bankAccount || '-'} (${wd.id})`);
             notifyAll(
                 'data_updated',
                 { message: `✅ อนุมัติถอน ${wd.amount} ฿ (${wd.phone})` },
@@ -528,12 +535,15 @@ app.post('/api/admin/reject-withdraw', checkAuth, async (req, res) => {
             await wd.save();
             
             const user = await User.findOne({ phone: wd.phone });
+            let creditDetail = `คืนเครดิต ${wd.amount.toLocaleString()} ฿ (${wd.id})`;
             if (user) {
-                user.credit += wd.amount;
+                const before = user.credit || 0;
+                user.credit = before + wd.amount;
                 await user.save();
+                creditDetail = `คืนเครดิต ${wd.amount.toLocaleString()} ฿ | เครดิต ${before.toLocaleString()} → ${user.credit.toLocaleString()} ฿ (${wd.id})`;
                 io.emit('credit_updated', { phone: user.phone, newCredit: user.credit, type: 'withdraw_reject' });
             }
-            logActivity(req, '❌ ปฏิเสธถอนเงิน', wd.phone, `คืนเครดิต ${wd.amount} บาท (รหัส: ${wd.id})`);
+            logActivity(req, '❌ ปฏิเสธถอนเงิน', wd.phone, creditDetail);
             notifyAll(
                 'data_updated',
                 { message: `❌ ปฏิเสธถอนและคืนเครดิต ${wd.amount} ฿ (${wd.phone})` },
@@ -640,19 +650,37 @@ app.get('/api/bills', checkAuth, async (req, res) => {
 });
 
 app.put('/api/bills/:billId', checkAuth, async (req, res) => {
-    await Bill.updateOne({ billId: req.params.billId }, { items: req.body.items, customerName: req.body.customerName });
-    logActivity(req, '✏️ แก้ไขบิลหวย', req.params.billId, `ลูกค้า: ${req.body.customerName || '-'}`);
-    notifyAll('data_updated', { message: `✏️ แก้ไขบิล ${req.params.billId}` }, `✏️ <b>แก้ไขบิลหวย</b>\nเลขบิล: ${req.params.billId}\nโดย: ${req.user.name}`);
+    const oldBill = await Bill.findOne({ billId: req.params.billId });
+    const newItems = Array.isArray(req.body.items) ? req.body.items : [];
+    const newTotal = newItems.reduce((sum, i) => sum + (Number(i.price) || 0), 0);
+    await Bill.updateOne(
+        { billId: req.params.billId },
+        { items: newItems, customerName: req.body.customerName, totalAmount: newTotal }
+    );
+    const oldTotal = oldBill ? (oldBill.totalAmount || 0) : 0;
+    logActivity(
+        req,
+        '✏️ แก้ไขบิลหวย',
+        req.params.billId,
+        `ลูกค้า: ${req.body.customerName || '-'} | ยอด ${oldTotal.toLocaleString()} → ${newTotal.toLocaleString()} ฿ (${newItems.length} รายการ)`
+    );
+    notifyAll('data_updated', { message: `✏️ แก้ไขบิล ${req.params.billId}` }, `✏️ <b>แก้ไขบิลหวย</b>\nเลขบิล: ${req.params.billId}\nยอด: ${oldTotal} → ${newTotal} ฿\nโดย: ${req.user.name}`);
     res.json({ status: 'success', message: 'แก้ไขสำเร็จ' });
 });
 
 app.delete('/api/bills/:billId', checkAuth, async (req, res) => {
     const bill = await Bill.findOneAndDelete({ billId: req.params.billId });
-    logActivity(req, '🧾 ลบบิลหวย', req.params.billId, `ลบโพยออก`);
+    const cats = bill && Array.isArray(bill.items) ? [...new Set(bill.items.map(i => i.category || 'ทั่วไป'))].join(', ') : '-';
+    const itemCount = bill && Array.isArray(bill.items) ? bill.items.length : 0;
+    const summary = bill
+        ? `ลูกค้า: ${bill.customerName || '-'} | หมวด: ${cats} | ยอด: ${(bill.totalAmount || 0).toLocaleString()} ฿ (${itemCount} รายการ)`
+        : 'ลบโพยออก';
+
+    logActivity(req, '🧾 ลบบิลหวย', req.params.billId, summary);
     notifyAll(
         'data_updated',
         { message: `🗑️ ลบบิล ${req.params.billId}` },
-        `🗑️ <b>ลบบิลหวย</b>\nเลขบิล: ${req.params.billId}\nลูกค้า: ${bill ? bill.customerName : '-'}\nยอด: ${bill ? bill.totalAmount : 0} ฿\nโดย: ${req.user.name}`
+        `🗑️ <b>ลบบิลหวย</b>\nเลขบิล: ${req.params.billId}\n${summary}\nโดย: ${req.user.name}`
     );
     res.json({ status: 'success', message: 'ลบสำเร็จ' });
 });
@@ -757,7 +785,7 @@ app.post('/api/admin/process-results', checkAuth, async (req, res) => {
                 totalPayout += billTotalWin;
             }
         }
-        logActivity(req, '🏆 ตรวจผลรางวัล', category || 'ทั้งหมด', `ถูกรางวัล ${totalWinners} บิล ยอดจ่าย ${totalPayout} บาท`);
+        logActivity(req, '🏆 ตรวจผลรางวัล', category || 'ทั้งหมด', `ถูกรางวัล ${totalWinners} บิล ยอดจ่าย ${totalPayout.toLocaleString()} บาท`);
         notifyAll(
             'data_updated',
             { message: `🏆 ประกาศผลรางวัลแล้ว! ปรับยอดให้ผู้โชคดีเรียบร้อย` },
@@ -803,7 +831,7 @@ app.post('/api/admin/results', checkAuth, async (req, res) => {
     if (index !== -1) arr[index] = req.body;
     else arr.push(req.body);
     await AppData.updateOne({ key: 'lottoResults' }, { value: arr }, { upsert: true });
-    logActivity(req, '📢 บันทึกผลหวย', req.body.category || 'ทั่วไป', JSON.stringify(req.body));
+    logActivity(req, '📢 บันทึกผลหวย', req.body.category || 'ทั่วไป', `อัปเดตผลรางวัล`);
     notifyAll('data_updated', { message: `📢 อัปเดตผลรางวัล ${req.body.category || ''}` }, `📢 <b>บันทึกผลหวย</b>\nหมวด: <b>${req.body.category || '-'}</b>\nโดย: ${req.user.name}`);
     res.json({ status: 'success', message: 'บันทึกผลสำเร็จ' });
 });
