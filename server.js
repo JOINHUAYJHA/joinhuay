@@ -87,13 +87,14 @@ const appDataSchema = new mongoose.Schema({
 const AppData = mongoose.model('AppData', appDataSchema);
 
 // ==========================================
-// 👨‍💼 ระบบพนักงาน (Employee Schema)
+// 👨‍💼 ระบบพนักงาน (Employee Schema + Permissions)
 // ==========================================
 const employeeSchema = new mongoose.Schema({
     username: { type: String, required: true, unique: true },
     password: { type: String, required: true },
     name: { type: String, required: true },
     role: { type: String, default: 'employee' },
+    permissions: { type: [String], default: ['ticket'] },
     token: { type: String },
     createdAt: { type: Date, default: Date.now }
 });
@@ -112,7 +113,6 @@ const activityLogSchema = new mongoose.Schema({
 });
 const ActivityLog = mongoose.model('ActivityLog', activityLogSchema);
 
-// ฟังก์ชันบันทึกประวัติอัตโนมัติ (รองรับระบุชื่อ/สิทธิ์เองตอนล็อกอิน)
 const logActivity = async (req, action, target, details, overrideUser = null) => {
     try {
         const userObj = overrideUser || req.user;
@@ -150,26 +150,37 @@ const notifyAll = (socketEvent, socketPayload, telegramHtml) => {
 let currentAdminOTP = null;
 
 // ==========================================
-// 🔐 ระบบยืนยันตัวตน (รองรับ แอดมินหลัก + พนักงาน)
+// 🔐 ระบบยืนยันตัวตนและตรวจสอบสิทธิ์
 // ==========================================
 const checkAuth = async (req, res, next) => {
     const token = req.headers['authorization'];
     if (!token) return res.status(403).json({ status: 'error', message: 'Unauthorized' });
 
     if (token === (process.env.ADMIN_PIN || "1234")) {
-        req.user = { role: 'master', name: 'Admin Master' };
+        req.user = { role: 'master', name: 'Admin Master', permissions: ['*'] };
         return next();
     }
 
     try {
         const emp = await Employee.findOne({ token: token });
         if (emp) {
-            req.user = { role: emp.role, name: emp.name, id: emp._id };
+            req.user = { role: emp.role, name: emp.name, id: emp._id, permissions: emp.permissions || [] };
             return next();
         }
     } catch (e) {}
 
     res.status(403).json({ status: 'error', message: 'Unauthorized: ปฏิเสธการเข้าถึง' });
+};
+
+const requirePermission = (perm) => (req, res, next) => {
+    if (!req.user) return res.status(403).json({ status: 'error', message: 'Unauthorized' });
+    if (req.user.role === 'master' || (Array.isArray(req.user.permissions) && req.user.permissions.includes('*'))) {
+        return next();
+    }
+    if (Array.isArray(req.user.permissions) && req.user.permissions.includes(perm)) {
+        return next();
+    }
+    return res.status(403).json({ status: 'error', message: 'ไม่มีสิทธิ์ใช้งานฟีเจอร์นี้' });
 };
 
 app.post('/api/admin/login', async (req, res) => {
@@ -179,7 +190,7 @@ app.post('/api/admin/login', async (req, res) => {
         currentAdminOTP = Math.floor(100000 + Math.random() * 900000).toString();
         await logActivity(req, '🔐 ขอ OTP ล็อกอิน', 'admin', 'แอดมินหลักขอรหัส OTP ผ่าน Telegram', { name: 'Admin Master', role: 'master' });
         await sendTelegramNotify(`🔐 <b>แจ้งเตือนเข้าสู่ระบบแอดมินหลัก</b>\n🔑 รหัส OTP คือ: <b>${currentAdminOTP}</b>\n⏳ รหัสใช้ได้ครั้งเดียว`);
-        return res.json({ status: 'require_otp', message: 'ส่ง OTP ไป Telegram แล้ว', role: 'master' });
+        return res.json({ status: 'require_otp', message: 'ส่ง OTP ไป Telegram แล้ว', role: 'master', permissions: ['*'] });
     }
 
     try {
@@ -189,9 +200,10 @@ app.post('/api/admin/login', async (req, res) => {
             emp.token = newToken;
             await emp.save();
 
-            await logActivity(req, '🔓 เข้าสู่ระบบ', emp.username, `พนักงาน: ${emp.name}`, { name: emp.name, role: emp.role });
+            const perms = emp.permissions || [];
+            await logActivity(req, '🔓 เข้าสู่ระบบ', emp.username, `พนักงาน: ${emp.name} | สิทธิ์: ${perms.join(', ') || 'ไม่มี'}`, { name: emp.name, role: emp.role });
             await sendTelegramNotify(`👨‍💼 <b>พนักงานเข้าสู่ระบบ</b>\nชื่อ: ${emp.name}\nUser: ${emp.username}`);
-            return res.json({ status: 'success', token: newToken, role: emp.role, name: emp.name });
+            return res.json({ status: 'success', token: newToken, role: emp.role, name: emp.name, permissions: perms });
         }
     } catch (e) {}
 
@@ -204,14 +216,14 @@ app.post('/api/admin/verify_otp', async (req, res) => {
         currentAdminOTP = null;
         await logActivity(req, '✅ ยืนยัน OTP สำเร็จ', 'admin', 'แอดมินหลักเข้าสู่ระบบสำเร็จ', { name: 'Admin Master', role: 'master' });
         sendTelegramNotify(`✅ <b>แอดมินหลักยืนยัน OTP สำเร็จ</b>`);
-        res.json({ status: 'success', token: (process.env.ADMIN_PIN || "1234"), role: 'master', name: 'Admin Master' });
+        res.json({ status: 'success', token: (process.env.ADMIN_PIN || "1234"), role: 'master', name: 'Admin Master', permissions: ['*'] });
     } else {
         res.status(401).json({ status: 'error', message: 'รหัส OTP ไม่ถูกต้อง' });
     }
 });
 
 // ==========================================
-// 👨‍💼 API สำหรับจัดการบัญชีพนักงาน (เพิ่ม/ลบ/ดู)
+// 👨‍💼 API สำหรับจัดการบัญชีพนักงาน (เพิ่ม/ลบ/ดู/แก้สิทธิ์)
 // ==========================================
 app.get('/api/admin/employees', checkAuth, async (req, res) => {
     if (req.user.role !== 'master') return res.status(403).json({ status: 'error', message: 'เฉพาะแอดมินหลักเท่านั้น' });
@@ -222,14 +234,29 @@ app.get('/api/admin/employees', checkAuth, async (req, res) => {
 app.post('/api/admin/employees', checkAuth, async (req, res) => {
     if (req.user.role !== 'master') return res.status(403).json({ status: 'error', message: 'ไม่มีสิทธิ์' });
     try {
-        const newEmp = new Employee({ username: req.body.username, password: req.body.password, name: req.body.name });
+        const perms = Array.isArray(req.body.permissions) ? req.body.permissions : ['ticket'];
+        const newEmp = new Employee({
+            username: req.body.username,
+            password: req.body.password,
+            name: req.body.name,
+            permissions: perms
+        });
         await newEmp.save();
-        logActivity(req, '➕ เพิ่มพนักงาน', req.body.username, `ชื่อ: ${req.body.name}`);
-        notifyAll('data_updated', { message: `👨‍💼 เพิ่มพนักงานใหม่: ${req.body.name}` }, `👨‍💼 <b>เพิ่มบัญชีพนักงานใหม่</b>\nชื่อ: ${req.body.name}\nUser: ${req.body.username}\nโดย: ${req.user.name}`);
+        logActivity(req, '➕ เพิ่มพนักงาน', req.body.username, `ชื่อ: ${req.body.name} | สิทธิ์: ${perms.join(', ') || 'ไม่มี'}`);
+        notifyAll('data_updated', { message: `👨‍💼 เพิ่มพนักงานใหม่: ${req.body.name}` }, `👨‍💼 <b>เพิ่มบัญชีพนักงานใหม่</b>\nชื่อ: ${req.body.name}\nUser: ${req.body.username}\nสิทธิ์: ${perms.join(', ') || 'ไม่มี'}\nโดย: ${req.user.name}`);
         res.json({ status: 'success', message: 'เพิ่มบัญชีพนักงานสำเร็จ' });
     } catch(e) {
         res.status(400).json({ status: 'error', message: 'Username นี้มีการใช้งานแล้วค่ะ' });
     }
+});
+
+app.put('/api/admin/employees/:id/permissions', checkAuth, async (req, res) => {
+    if (req.user.role !== 'master') return res.status(403).json({ status: 'error', message: 'ไม่มีสิทธิ์' });
+    const perms = Array.isArray(req.body.permissions) ? req.body.permissions : [];
+    const emp = await Employee.findByIdAndUpdate(req.params.id, { permissions: perms }, { new: true });
+    if (!emp) return res.status(404).json({ status: 'error', message: 'ไม่พบพนักงาน' });
+    logActivity(req, '🔑 อัปเดตสิทธิ์พนักงาน', emp.username, `ชื่อ: ${emp.name} | สิทธิ์: ${perms.join(', ') || 'ไม่มี'}`);
+    res.json({ status: 'success', message: 'อัปเดตสิทธิ์สำเร็จ', data: emp });
 });
 
 app.delete('/api/admin/employees/:id', checkAuth, async (req, res) => {
@@ -293,14 +320,14 @@ app.get('/api/user/profile/:phone', async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.get('/api/users', checkAuth, async (req, res) => {
+app.get('/api/users', checkAuth, requirePermission('result'), async (req, res) => {
     try { 
         const users = await User.find().sort({ createdAt: -1 });
         res.json({ status: 'success', data: users }); 
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.put('/api/users/:phone/credit', checkAuth, async (req, res) => {
+app.put('/api/users/:phone/credit', checkAuth, requirePermission('finance'), async (req, res) => {
     try {
         const user = await User.findOne({ phone: req.params.phone });
         if (!user) return res.status(404).json({ status: 'error', message: 'ไม่พบผู้ใช้งาน' });
@@ -322,7 +349,7 @@ app.put('/api/users/:phone/credit', checkAuth, async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.put('/api/users/:phone/reduce-credit', checkAuth, async (req, res) => {
+app.put('/api/users/:phone/reduce-credit', checkAuth, requirePermission('finance'), async (req, res) => {
     try {
         const user = await User.findOne({ phone: req.params.phone });
         if (!user) return res.status(404).json({ status: 'error', message: 'ไม่พบผู้ใช้งาน' });
@@ -346,7 +373,7 @@ app.put('/api/users/:phone/reduce-credit', checkAuth, async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.delete('/api/users/:phone', checkAuth, async (req, res) => {
+app.delete('/api/users/:phone', checkAuth, requirePermission('result'), async (req, res) => {
     try {
         const user = await User.findOneAndDelete({ phone: req.params.phone });
         if (!user) return res.status(404).json({ status: 'error', message: 'ไม่พบข้อมูลลูกค้านี้' });
@@ -357,7 +384,7 @@ app.delete('/api/users/:phone', checkAuth, async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.post('/api/user/updateBank/:phone', checkAuth, async (req, res) => {
+app.post('/api/user/updateBank/:phone', checkAuth, requirePermission('result'), async (req, res) => {
     try {
         const { bankName, bankAccount } = req.body;
         const oldUser = await User.findOne({ phone: req.params.phone });
@@ -369,7 +396,7 @@ app.post('/api/user/updateBank/:phone', checkAuth, async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.post('/api/user/ban/:phone', checkAuth, async (req, res) => {
+app.post('/api/user/ban/:phone', checkAuth, requirePermission('result'), async (req, res) => {
     try {
         await User.updateOne({ phone: req.params.phone }, { isBanned: true });
         logActivity(req, '🚫 แบนลูกค้า', req.params.phone, `ระงับการใช้งาน`);
@@ -378,7 +405,7 @@ app.post('/api/user/ban/:phone', checkAuth, async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.post('/api/user/unban/:phone', checkAuth, async (req, res) => {
+app.post('/api/user/unban/:phone', checkAuth, requirePermission('result'), async (req, res) => {
     try {
         await User.updateOne({ phone: req.params.phone }, { isBanned: false });
         logActivity(req, '✅ ปลดแบนลูกค้า', req.params.phone, `คืนสิทธิ์การใช้งาน`);
@@ -421,14 +448,14 @@ app.post('/api/deposit', async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.get('/api/admin/deposits', checkAuth, async (req, res) => {
+app.get('/api/admin/deposits', checkAuth, requirePermission('finance'), async (req, res) => {
     try {
         const deposits = await Deposit.find().sort({ createdAt: -1 });
         res.json({ status: 'success', data: deposits });
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.post('/api/admin/approve-deposit', checkAuth, async (req, res) => {
+app.post('/api/admin/approve-deposit', checkAuth, requirePermission('finance'), async (req, res) => {
     try {
         const dp = await Deposit.findOne({ id: req.body.depositId });
         if (!dp || dp.status !== 'pending') return res.status(400).json({ status: 'error', message: 'รายการไม่ถูกต้อง' });
@@ -456,7 +483,7 @@ app.post('/api/admin/approve-deposit', checkAuth, async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.delete('/api/admin/deposits/:id', checkAuth, async (req, res) => {
+app.delete('/api/admin/deposits/:id', checkAuth, requirePermission('finance'), async (req, res) => {
     try {
         const depositId = req.params.id;
         const deposit = await Deposit.findOneAndDelete({ id: depositId });
@@ -500,12 +527,12 @@ app.post('/api/withdraw', async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.get('/api/admin/withdrawals', checkAuth, async (req, res) => {
+app.get('/api/admin/withdrawals', checkAuth, requirePermission('finance'), async (req, res) => {
     const wd = await Withdrawal.find().sort({ createdAt: -1 });
     res.json({ status: 'success', data: wd });
 });
 
-app.post('/api/admin/approve-withdraw', checkAuth, async (req, res) => {
+app.post('/api/admin/approve-withdraw', checkAuth, requirePermission('finance'), async (req, res) => {
     try {
         const wd = await Withdrawal.findOne({ id: req.body.withdrawId });
         if (wd && wd.status === 'pending') {
@@ -527,7 +554,7 @@ app.post('/api/admin/approve-withdraw', checkAuth, async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.post('/api/admin/reject-withdraw', checkAuth, async (req, res) => {
+app.post('/api/admin/reject-withdraw', checkAuth, requirePermission('finance'), async (req, res) => {
     try {
         const wd = await Withdrawal.findOne({ id: req.body.withdrawId });
         if(wd && wd.status === 'pending') {
@@ -625,7 +652,7 @@ app.post('/api/bills', async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.get('/api/bills', checkAuth, async (req, res) => {
+app.get('/api/bills', checkAuth, requirePermission('ticket'), async (req, res) => {
     try {
         const bills = await Bill.find().sort({ createdAt: -1 });
         let flatData = [];
@@ -649,7 +676,7 @@ app.get('/api/bills', checkAuth, async (req, res) => {
     } catch (error) { res.status(500).json({ status: 'error', message: error.message }); }
 });
 
-app.put('/api/bills/:billId', checkAuth, async (req, res) => {
+app.put('/api/bills/:billId', checkAuth, requirePermission('ticket'), async (req, res) => {
     const oldBill = await Bill.findOne({ billId: req.params.billId });
     const newItems = Array.isArray(req.body.items) ? req.body.items : [];
     const newTotal = newItems.reduce((sum, i) => sum + (Number(i.price) || 0), 0);
@@ -668,7 +695,7 @@ app.put('/api/bills/:billId', checkAuth, async (req, res) => {
     res.json({ status: 'success', message: 'แก้ไขสำเร็จ' });
 });
 
-app.delete('/api/bills/:billId', checkAuth, async (req, res) => {
+app.delete('/api/bills/:billId', checkAuth, requirePermission('ticket'), async (req, res) => {
     const bill = await Bill.findOneAndDelete({ billId: req.params.billId });
     const cats = bill && Array.isArray(bill.items) ? [...new Set(bill.items.map(i => i.category || 'ทั่วไป'))].join(', ') : '-';
     const itemCount = bill && Array.isArray(bill.items) ? bill.items.length : 0;
@@ -714,7 +741,7 @@ app.post('/api/appdata', checkAuth, async (req, res) => {
 // ==========================================
 // 🏆 API ตรวจผลรางวัล
 // ==========================================
-app.post('/api/admin/process-results', checkAuth, async (req, res) => {
+app.post('/api/admin/process-results', checkAuth, requirePermission('result'), async (req, res) => {
     try {
         const { category, top3, top2, bot2 } = req.body;
         const bills = await Bill.find();
@@ -800,7 +827,7 @@ app.get('/api/admin/popup-setting', async (req, res) => {
     res.json({ status: 'success', data: doc ? doc.value : { isEnabled: false, imageUrl: "", text: "" } });
 });
 
-app.post('/api/admin/popup-setting', checkAuth, async (req, res) => {
+app.post('/api/admin/popup-setting', checkAuth, requirePermission('web'), async (req, res) => {
     await AppData.updateOne({ key: 'popupSetting' }, { value: req.body }, { upsert: true });
     logActivity(req, '🪟 ตั้งค่าป๊อปอัป', 'popupSetting', `เปิดใช้งาน: ${req.body.isEnabled ? 'ใช่' : 'ไม่'}`);
     notifyAll('data_updated', { message: `🪟 อัปเดตป๊อปอัปหน้าเว็บ` }, `🪟 <b>อัปเดตการตั้งค่าป๊อปอัป</b>\nสถานะ: ${req.body.isEnabled ? 'เปิด' : 'ปิด'}\nโดย: ${req.user.name}`);
@@ -812,7 +839,7 @@ app.get('/api/web-settings', async (req, res) => {
     res.json({ status: 'success', data: doc ? doc.value : { themeColor: "#0ea5e9", banners: [] } });
 });
 
-app.post('/api/admin/web-settings', checkAuth, async (req, res) => {
+app.post('/api/admin/web-settings', checkAuth, requirePermission('web'), async (req, res) => {
     await AppData.updateOne({ key: 'webSettings' }, { value: req.body }, { upsert: true });
     logActivity(req, '🎨 ตั้งค่าหน้าเว็บ', 'webSettings', `อัปเดตธีม/แบนเนอร์`);
     notifyAll('data_updated', { message: '🎨 มีการอัปเดตหน้าตาเว็บไซต์' }, `🎨 <b>อัปเดตหน้าตาเว็บไซต์</b>\nโดย: ${req.user.name}`);
@@ -824,7 +851,7 @@ app.get('/api/results', async (req, res) => {
     res.json({ status: 'success', data: doc ? doc.value : [] });
 });
 
-app.post('/api/admin/results', checkAuth, async (req, res) => {
+app.post('/api/admin/results', checkAuth, requirePermission('result'), async (req, res) => {
     let doc = await AppData.findOne({ key: 'lottoResults' });
     let arr = doc ? doc.value : [];
     const index = arr.findIndex(item => item.category === req.body.category);
@@ -836,7 +863,7 @@ app.post('/api/admin/results', checkAuth, async (req, res) => {
     res.json({ status: 'success', message: 'บันทึกผลสำเร็จ' });
 });
 
-app.post('/api/archive', checkAuth, async (req, res) => {
+app.post('/api/archive', checkAuth, requirePermission('ticket'), async (req, res) => {
     const count = await Bill.countDocuments();
     await Bill.deleteMany({});
     logActivity(req, '📦 ตัดรอบบิล', 'bills', `ลบ ${count} บิล`);
